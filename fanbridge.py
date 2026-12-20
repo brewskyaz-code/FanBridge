@@ -16,7 +16,7 @@ Only the Python standard library is used.
 import argparse, ctypes, glob, json, os, re, shutil, signal, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.2"
+VERSION = "1.1.1"
 DEFAULT_DIR = "/mnt/shared/FanBridge"
 PORT = 8203
 HWMON_ROOT = os.environ.get("FANBRIDGE_HWMON", "/sys/class/hwmon")
@@ -189,6 +189,12 @@ class ConfigFile:
         os.makedirs(bdir, exist_ok=True)
         backup = os.path.join(bdir, "userConfig_" + time.strftime("%Y%m%d-%H%M%S") + ".json")
         shutil.copy2(self.path, backup)
+        self._write(self.path)
+        self.mtime = os.path.getmtime(self.path)
+        return backup
+
+    def encode(self):
+        """The config as bytes, laid out the way Fan Control wrote it."""
         text = json.dumps(self.data, indent=2, ensure_ascii=False)
         if self.trailing_newline:
             text += "\n"
@@ -197,14 +203,32 @@ class ConfigFile:
         raw = text.encode("utf-8")
         if self.bom:
             raw = b"\xef\xbb\xbf" + raw
-        tmp = self.path + ".tmp"
+        return raw
+
+    def _write(self, path):
+        tmp = path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write(raw)
+            f.write(self.encode())
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, self.path)
-        self.mtime = os.path.getmtime(self.path)
-        return backup
+        os.replace(tmp, path)
+
+    def save_copy(self, name, overwrite=False):
+        """'Save as': write the current setup to another file in the config
+        folder. The main file is not touched. Returns (file name, written?)."""
+        name = name.strip()
+        if name.lower().endswith(".json"):
+            name = name[:-5].strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,59}$", name) or name.endswith("."):
+            raise ValueError("use letters, numbers, spaces, dashes or underscores for the name")
+        fname = name + ".json"
+        if fname.lower() == os.path.basename(self.path).lower():
+            raise ValueError("that is the main file - use Save for that")
+        path = os.path.join(os.path.dirname(self.path), fname)
+        if os.path.exists(path) and not overwrite:
+            return fname, False
+        self._write(path)
+        return fname, True
 
     def fc(self):
         return self.data.get("FanControl", {})
@@ -436,6 +460,7 @@ class Engine:
         self.current = {}       # control id -> percent last commanded
         self.taken = {}         # control id -> saved original state
         self.status = {"sensors": {}, "curves": {}, "controls": [], "notes": [], "time": 0}
+        self.dirty = False      # edits applied from the web page but not saved to the file yet
         self.load_map()
 
     def load_map(self):
@@ -557,11 +582,7 @@ class Engine:
         elif e["type"] == "nvml":
             saved.update(uuid=e["uuid"], fan=e["fan"])
         self.taken[ident] = saved
-        try:
-            with open(STATE_FILE, "w") as f:
-                json.dump(self.taken, f)
-        except OSError:
-            pass
+        self._save_state()
 
     def write(self, ident, e, percent):
         if self.dry:
@@ -586,31 +607,41 @@ class Engine:
             for c in fc.get("Controls", []):
                 ident = c.get("Identifier")
                 row = {"name": c.get("NickName"), "id": ident, "percent": None, "rpm": None, "state": "",
-                       "level": "ok"}
+                       "level": "ok", "manual": False}
                 e = self.map["controls"].get(ident, {"type": "none"})
                 row["rpm"] = self.read_rpm((c.get("PairedFanSensor") or {}).get("Identifier"))
                 if c.get("IsHidden"):
                     continue
                 rows.append(row)
                 if not c.get("Enable"):
+                    self.release(ident)
                     row["state"] = "off in Fan Control - left to the motherboard"
                     row["level"] = "info"
                     continue
                 if c.get("ManualControl"):
                     target, row["curve"] = float(c.get("ManualControlValue", SAFE_PERCENT)), "manual"
+                    row["manual"] = True
                 else:
                     cname = (c.get("SelectedFanCurve") or {}).get("Name")
                     row["curve"] = cname
                     cv = curves.get(cname)
                     if not cv or cv["percent"] is None:
-                        row["state"] = "curve type not supported - left to the motherboard"
-                        row["level"] = "warn"
+                        self.release(ident)
+                        row["state"] = ("no curve selected" if not cname else "curve type not supported") \
+                            + " - left to the motherboard"
+                        row["level"] = "info" if not cname else "warn"
                         continue
-                    target = cv["percent"] + float(c.get("SelectedOffset", 0) or 0)
+                    target = cv["percent"]
                     if cv["state"] not in ("ok", "flat"):
                         row["state"] = cv["state"]
                         row["level"] = "warn"
-                target = max(float(c.get("MinimumPercent", 0)), min(float(c.get("MaximumPercent", 100)), target))
+                # Same order as Fan Control: offset, then stop %, then the hard limits.
+                target += float(c.get("SelectedOffset", 0) or 0)
+                stop_pct = float(c.get("SelectedStop", 0) or 0)
+                if stop_pct > 0 and target < stop_pct:
+                    target = 0.0
+                target = max(float(c.get("MinimumPercent", 0) or 0),
+                             min(float(c.get("MaximumPercent", 100) or 100), target))
                 target = max(0.0, min(100.0, target))
                 if e.get("type", "none") == "none":
                     row["state"] = "not controlled on Linux - left to the motherboard/card"
@@ -623,6 +654,10 @@ class Engine:
                     upstep = float(c.get("SelectedCommandStepUp", 100) or 100) * dt
                     dnstep = float(c.get("SelectedCommandStepDown", 100) or 100) * dt
                     new = min(target, prev + upstep) if target > prev else max(target, prev - dnstep)
+                    # Start %: kick a stopped fan with at least this much.
+                    start_pct = float(c.get("SelectedStart", 0) or 0)
+                    if prev <= 0 < target and start_pct > new:
+                        new = min(100.0, start_pct)
                 try:
                     if prev is None or round(new) != round(prev):
                         self.write(ident, e, new)
@@ -638,31 +673,49 @@ class Engine:
                         log("%s: write failed: %s" % (c.get("NickName"), ex))
             self.status = {"sensors": {k: round(v, 1) for k, v in temps.items()}, "curves": curves,
                            "controls": rows, "notes": notes, "time": time.time(), "dry": self.dry,
-                           "config": self.cfg.path}
+                           "config": self.cfg.path, "dirty": self.dirty, "version": VERSION}
+
+    def _save_state(self):
+        try:
+            if self.taken:
+                with open(STATE_FILE, "w") as f:
+                    json.dump(self.taken, f)
+            elif os.path.exists(STATE_FILE):
+                os.remove(STATE_FILE)
+        except OSError:
+            pass
+
+    def _give_back(self, ident, s):
+        try:
+            if s["type"] == "hwmon":
+                d = hwmon_dir(s["chip"])
+                en = os.path.join(d, "pwm%d_enable" % s["pwm"])
+                if s.get("enable") not in (None, 1) and os.path.exists(en):
+                    write_int(en, s["enable"])          # back to the board's own curve
+                else:
+                    write_int(os.path.join(d, "pwm%d" % s["pwm"]), 255)   # unknown: full speed
+            elif s["type"] == "nvml":
+                if self.nvml is None:
+                    self.nvml = Nvml()
+                self.nvml.set_default(s["uuid"], s["fan"])
+        except Exception as ex:
+            log("restore %s failed: %s" % (ident, ex))
+
+    def release(self, ident):
+        """Hand one fan back (it was switched off or lost its curve)."""
+        self.current.pop(ident, None)
+        if ident in self.taken and not self.dry:
+            self._give_back(ident, self.taken.pop(ident))
+            self._save_state()
 
     def restore(self, saved=None):
         """Give every fan back. Used on exit and by the 'restore' command."""
         saved = saved if saved is not None else self.taken
         for ident, s in list(saved.items()):
-            try:
-                if s["type"] == "hwmon":
-                    d = hwmon_dir(s["chip"])
-                    en = os.path.join(d, "pwm%d_enable" % s["pwm"])
-                    if s.get("enable") not in (None, 1) and os.path.exists(en):
-                        write_int(en, s["enable"])          # back to the board's own curve
-                    else:
-                        write_int(os.path.join(d, "pwm%d" % s["pwm"]), 255)   # unknown: full speed
-                elif s["type"] == "nvml":
-                    if self.nvml is None:
-                        self.nvml = Nvml()
-                    self.nvml.set_default(s["uuid"], s["fan"])
-            except Exception as ex:
-                log("restore %s failed: %s" % (ident, ex))
+            self._give_back(ident, s)
         self.taken = {}
-        try:
-            os.remove(STATE_FILE)
-        except OSError:
-            pass
+        self.current = {}
+        self._save_state()
 
 
 # -------------------------------------------------------------------- web ---
@@ -671,60 +724,216 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>FanBridge</ti
 <style>
 body{background:#0b1a33;color:#d8f6ff;font-family:Segoe UI,Ubuntu,sans-serif;margin:0;padding:18px}
 h1{font-size:22px;letter-spacing:2px;color:#fff;margin:0 0 2px}
-.sub{color:#35e0f2;font-size:12px;letter-spacing:1px;margin-bottom:16px}
+.sub{color:#35e0f2;font-size:12px;letter-spacing:1px;margin-bottom:6px}
 h2{font-size:14px;color:#35e0f2;letter-spacing:1px;margin:20px 0 8px;text-transform:uppercase}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;align-items:start}
 .card{border:1px solid #2aa9c9;border-radius:6px;padding:12px;background:#10284d;box-shadow:0 0 10px #0af3}
-.name{font-weight:600;color:#fff}.big{font-size:26px;color:#35e0f2}.dim{color:#8fb4c9;font-size:12px}
-.warn{color:#ff6b8a;font-size:12px}
-input{width:64px;background:#0b1a33;color:#fff;border:1px solid #2aa9c9;border-radius:4px;padding:4px;font-size:14px}
+.card.off{opacity:.62}
+.row{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.big{font-size:26px;color:#35e0f2}.dim{color:#8fb4c9;font-size:12px}.warn{color:#ff6b8a;font-size:12px}
+.title{font-weight:600;color:#fff}
+input,select{background:#0b1a33;color:#fff;border:1px solid #2aa9c9;border-radius:4px;padding:4px;font-size:14px}
+input[type=number]{width:64px}
+.name{flex:1;min-width:0;font-weight:600;color:#fff;border:1px solid transparent;border-radius:4px;padding:2px 4px;overflow-wrap:anywhere;cursor:text;outline:none}
+.name:hover,.name:focus{border-color:#2aa9c9;background:#0b1a33}
+.row.head{align-items:flex-start}
+select{flex:1;min-width:0}
+input[type=range]{flex:1;padding:0;accent-color:#35e0f2}
+input[type=checkbox]{accent-color:#35e0f2}
 button{background:#12b5cb;color:#00212b;border:0;border-radius:4px;padding:8px 16px;font-weight:700;cursor:pointer}
 button.small{padding:3px 8px;background:#1d4b78;color:#d8f6ff}
-table{border-collapse:collapse}td{padding:2px 6px 2px 0}
-#msg{margin-left:12px;color:#aeea00}
+button.plain{background:#1d4b78;color:#d8f6ff}
+table{border-collapse:collapse}td{padding:2px 6px 2px 0;font-size:13px}
+.sw{position:relative;width:38px;height:20px;flex:none}
+.sw input{opacity:0;width:0;height:0}
+.sw span{position:absolute;inset:0;background:#33506e;border-radius:20px;cursor:pointer;transition:.15s}
+.sw span:before{content:"";position:absolute;width:14px;height:14px;left:3px;top:3px;background:#d8f6ff;border-radius:50%;transition:.15s}
+.sw input:checked+span{background:#12b5cb}.sw input:checked+span:before{transform:translateX(18px)}
+.badge{background:#ffb020;color:#2b1a00;font-size:11px;font-weight:700;border-radius:3px;padding:1px 6px;letter-spacing:1px}
+details{margin-top:6px}summary{cursor:pointer;color:#8fb4c9;font-size:12px}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.right{text-align:right;min-height:30px}
+#bar{display:none;align-items:center;justify-content:flex-end;gap:6px;font-size:12px;color:#ffd27a}
+#bar.on{display:flex}button.go{background:#12b5cb;color:#00212b}
+#msg{color:#aeea00;font-size:12px;margin-top:3px}#msg.err{color:#ff6b8a}
 </style></head><body>
-<h1>FANBRIDGE</h1><div class="sub" id="sub">LOADING</div>
+<div class="top"><div><h1>FANBRIDGE</h1><div class="sub" id="sub">LOADING</div></div>
+<div class="right"><div id="bar"><span>&#9679; Changes are live, not saved yet</span>
+<button class="small go" onclick="save()" title="Write the changes into the main Fan Control file">Save</button>
+<button class="small" onclick="saveAs()" title="Write a copy under another name and leave the main file as it is">Save as&hellip;</button>
+<button class="small" onclick="discard()" title="Go back to what is in the main file">Discard</button></div>
+<div id="msg"></div></div></div>
 <h2>Fans</h2><div class="grid" id="controls"></div>
 <h2>Curves</h2><div class="grid" id="curves"></div>
-<p><button onclick="save()">Save to Fan Control file</button><span id="msg"></span></p>
-<p class="dim">Saving keeps a dated backup in the config folder's "backups" folder. Windows Fan Control picks the change up the next time it starts.</p>
+<p class="dim">Changes control the fans right away. Save writes them into the main Fan Control file (a dated backup is kept in the "backups" folder). Save as writes a copy you can load in Fan Control on Windows and leaves the main file alone. Fan Control reads its file when it starts.</p>
 <script>
-let cfg=null,dirty=false;
-async function j(u,o){const r=await fetch(u,o);return r.json()}
-function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-async function status(){
-  const s=await j('/api/status');
-  document.getElementById('sub').textContent=(s.dry?'DRY RUN - NOT CONTROLLING FANS':'CONTROLLING FANS')+'  /  '+s.config;
-  document.getElementById('controls').innerHTML=s.controls.map(c=>`<div class="card"><div class="name">${esc(c.name)}</div>
-   <div class="big">${c.percent==null?'--':c.percent+' %'}</div>
-   <div class="dim">${c.rpm==null?'':c.rpm+' RPM &nbsp; '}${c.curve?'curve: '+esc(c.curve):''}</div>
-   <div class="${c.level=='warn'?'warn':'dim'}">${esc(c.state)}</div></div>`).join('');
-  for(const n in s.curves){const e=document.getElementById('live-'+n);
-    if(e){const c=s.curves[n];e.textContent=(c.temp==null?'':c.temp.toFixed(1)+' °C → ')+(c.percent==null?'not supported':Math.round(c.percent)+' %')}}
+let curves=[],controls=[],opened={};
+const SET=[['step_up','Step up %/s',1,100],['step_down','Step down %/s',1,100],['start','Start %',0,100],['stop','Stop %',0,100],
+           ['offset','Offset %',-100,100],['min','Minimum %',0,100],['max','Maximum %',0,100]];
+async function j(u){const r=await fetch(u);return r.json()}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function say(t,err){const m=document.getElementById('msg');m.textContent=t;m.className=err?'err':''}
+function dirty(on){document.getElementById('bar').className=on?'on':''}
+async function send(body){const r=await post('/api/apply',body);if(r.ok){dirty(true);say('')}else{say('Not applied: '+r.error,true);await load()}return r.ok}
+async function ctl(i,patch,redraw){Object.assign(controls[i],patch);const ok=await send({controls:[Object.assign({id:controls[i].id},patch)]});if(ok&&redraw)drawControls()}
+async function cur(i,redraw){const ok=await send({curves:[curves[i]]});if(ok&&redraw)drawCurves()}
+function rename(i,el){const n=el.textContent.replace(/\s+/g,' ').trim();
+  if(!n||n.length>60){el.textContent=controls[i].name;return}
+  el.textContent=n;if(n!=controls[i].name)ctl(i,{name:n})}
+function drawControls(){
+  document.getElementById('controls').innerHTML=controls.map((c,i)=>{
+    const opts=['<option value="">(no curve)</option>'].concat(curves.map(k=>`<option value="${esc(k.name)}"${k.name==c.curve?' selected':''}>${esc(k.name)}</option>`)).join('');
+    const sett=SET.map(s=>`<tr><td>${s[1]}</td><td><input type=number min=${s[2]} max=${s[3]} value="${c[s[0]]}" onchange="ctl(${i},{${s[0]}:+this.value})"></td></tr>`).join('');
+    return `<div class="card${c.enable?'':' off'}">
+     <div class="row head"><div class="name" contenteditable="true" spellcheck="false" title="Click to rename" onkeydown="if(event.key=='Enter'){event.preventDefault();this.blur()}" onblur="rename(${i},this)">${esc(c.name)}</div>
+       <label class="sw" title="On: FanBridge controls this fan. Off: left to the motherboard."><input type=checkbox ${c.enable?'checked':''} onchange="ctl(${i},{enable:this.checked},true)"><span></span></label></div>
+     <div class="row"><select ${c.manual?'disabled':''} onchange="ctl(${i},{curve:this.value||null})">${opts}</select></div>
+     <div class="row"><label class="dim"><input type=checkbox ${c.manual?'checked':''} onchange="ctl(${i},{manual:this.checked},true)"> Manual control</label>${c.manual?'<span class="badge">MANUAL</span>':''}</div>
+     ${c.manual?`<div class="row"><input type=range min=0 max=100 value="${c.manual_value}" oninput="document.getElementById('mv${i}').textContent=this.value+' %'" onchange="ctl(${i},{manual_value:+this.value})"><span id="mv${i}" class="dim">${c.manual_value} %</span></div>`:''}
+     <div class="big" id="p${i}">--</div><div class="dim" id="r${i}"></div><div class="dim" id="s${i}"></div>
+     <details ${opened[c.id]?'open':''} ontoggle="opened['${esc(c.id)}']=this.open"><summary>Settings</summary><table>${sett}</table></details></div>`}).join('');
 }
-function draw(){
-  document.getElementById('curves').innerHTML=cfg.map((c,i)=>{
+function drawCurves(){
+  document.getElementById('curves').innerHTML=curves.map((c,i)=>{
     let body='';
-    if(c.kind=='flat')body=`<table><tr><td>Speed</td><td><input type=number min=0 max=100 value="${c.percent}" onchange="cfg[${i}].percent=+this.value;dirty=true"> %</td></tr></table>`;
-    else if(c.kind=='graph')body='<table>'+c.points.map((p,k)=>`<tr><td><input type=number step=0.1 value="${p[0]}" onchange="cfg[${i}].points[${k}][0]=+this.value;dirty=true"> °C</td>
-      <td><input type=number min=0 max=100 value="${p[1]}" onchange="cfg[${i}].points[${k}][1]=+this.value;dirty=true"> %</td>
-      <td>${c.points.length>2?`<button class=small onclick="cfg[${i}].points.splice(${k},1);dirty=true;draw()">x</button>`:''}</td></tr>`).join('')+
-      `</table><button class=small onclick="cfg[${i}].points.push([cfg[${i}].points.at(-1)[0]+5,100]);dirty=true;draw()">+ point</button>`;
+    if(c.kind=='flat')body=`<table><tr><td>Speed</td><td><input type=number min=0 max=100 value="${c.percent}" onchange="curves[${i}].percent=+this.value;cur(${i})"> %</td></tr></table>`;
+    else if(c.kind=='graph')body='<table>'+c.points.map((p,k)=>`<tr><td><input type=number step=0.1 value="${p[0]}" onchange="curves[${i}].points[${k}][0]=+this.value;cur(${i})"> °C</td>
+      <td><input type=number min=0 max=100 value="${p[1]}" onchange="curves[${i}].points[${k}][1]=+this.value;cur(${i})"> %</td>
+      <td>${c.points.length>2?`<button class=small onclick="curves[${i}].points.splice(${k},1);cur(${i},true)">x</button>`:''}</td></tr>`).join('')+
+      `</table><button class=small onclick="curves[${i}].points.push([curves[${i}].points.at(-1)[0]+5,100]);cur(${i},true)">+ point</button>`;
     else body='<div class=warn>This curve type is not supported by FanBridge.</div>';
-    return `<div class="card"><div class="name">${esc(c.name)}</div><div class="dim">${esc(c.source_name||'')}</div>
-      <div class="big" style="font-size:18px" id="live-${esc(c.name)}"></div>${body}</div>`}).join('');
+    return `<div class="card"><div class="title">${esc(c.name)}</div><div class="dim">${esc(c.source_name||'')}</div>
+      <div class="big" style="font-size:18px" id="live${i}"></div>${body}</div>`}).join('');
 }
-async function load(){cfg=await j('/api/curves');draw()}
-async function save(){
-  const r=await j('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
-  document.getElementById('msg').textContent=r.ok?'Saved. Backup: '+r.backup:'NOT saved: '+r.error;
-  if(r.ok){dirty=false;load()}
+async function status(){
+  let s;try{s=await j('/api/status')}catch(e){document.getElementById('sub').textContent='FANBRIDGE IS NOT ANSWERING';return}
+  document.getElementById('sub').textContent=(s.dry?'DRY RUN - NOT CONTROLLING FANS':'CONTROLLING FANS')+'  /  v'+s.version+'  /  '+s.config;
+  dirty(s.dirty);
+  const by={};s.controls.forEach(c=>by[c.id]=c);
+  controls.forEach((c,i)=>{const r=by[c.id];if(!r)return;
+    const p=document.getElementById('p'+i);if(!p)return;
+    p.textContent=r.percent==null?'--':r.percent+' %';
+    document.getElementById('r'+i).textContent=r.rpm==null?'':r.rpm+' RPM';
+    const st=document.getElementById('s'+i);st.textContent=r.state;st.className=r.level=='warn'?'warn':'dim'});
+  curves.forEach((c,i)=>{const e=document.getElementById('live'+i),v=s.curves[c.name];if(!e||!v)return;
+    e.textContent=(v.temp==null?'':v.temp.toFixed(1)+' °C → ')+(v.percent==null?'not supported':Math.round(v.percent)+' %')});
 }
-load();status();setInterval(status,2000);
+async function load(){[curves,controls]=await Promise.all([j('/api/curves'),j('/api/controls')]);drawControls();drawCurves();status()}
+async function save(){const r=await post('/api/save');if(r.ok){say('Saved.');dirty(false)}else say('NOT saved: '+r.error,true)}
+async function saveAs(){let n=prompt('Save a copy as (a name, for example: quiet)');if(n==null)return;n=n.trim();if(!n)return;
+  let r=await post('/api/saveas',{name:n});
+  if(!r.ok&&r.exists){if(!confirm(r.file+' already exists. Replace it?'))return;r=await post('/api/saveas',{name:n,overwrite:true})}
+  say(r.ok?'Copy saved as '+r.file+'. The main file is unchanged.':'Not saved: '+r.error,!r.ok)}
+async function discard(){const r=await post('/api/discard');if(r.ok){say('Changes discarded.');await load()}else say('Could not discard: '+r.error,true)}
+load();setInterval(status,2000);
 </script></body></html>"""
 
+CONTROL_FIELDS = [      # page key, Fan Control field, lowest, highest
+    ("manual_value", "ManualControlValue", 0, 100),
+    ("offset", "SelectedOffset", -100, 100),
+    ("start", "SelectedStart", 0, 100),
+    ("stop", "SelectedStop", 0, 100),
+    ("min", "MinimumPercent", 0, 100),
+    ("max", "MaximumPercent", 0, 100),
+    ("step_up", "SelectedCommandStepUp", 1, 100),
+    ("step_down", "SelectedCommandStepDown", 1, 100),
+]
 
-def make_handler(engine):
+
+def controls_payload(fc):
+    out = []
+    for c in fc.get("Controls", []):
+        if c.get("IsHidden"):
+            continue
+        item = {"id": c.get("Identifier"), "name": c.get("NickName") or "", "enable": bool(c.get("Enable")),
+                "curve": (c.get("SelectedFanCurve") or {}).get("Name"), "manual": bool(c.get("ManualControl"))}
+        for key, field, lo, hi in CONTROL_FIELDS:
+            default = 100 if key == "max" else (8 if key.startswith("step") else 0)
+            v = c.get(field)
+            item[key] = default if v is None else v
+        out.append(item)
+    return out
+
+
+def curves_payload(fc):
+    out = []
+    for c in fc.get("FanCurves", []):
+        k = curve_kind(c)
+        src = (c.get("SelectedTempSource") or {}).get("Identifier")
+        item = {"name": c.get("Name"), "kind": k, "source": src, "source_name": friendly_source(fc, src)}
+        if k == "graph":
+            item["points"] = [list(p) for p in parse_points(c)]
+        elif k == "flat":
+            item["percent"] = c.get("Percent")
+        out.append(item)
+    return out
+
+
+def apply_edits(data, body):
+    """Apply edits from the web page to a copy of the config and return the copy.
+    Raises ValueError, leaving the original untouched, if anything is out of range.
+    Whole numbers are written wherever Fan Control stores whole numbers."""
+    if isinstance(body, list):
+        body = {"curves": body}
+    data = json.loads(json.dumps(data))
+    fc = data.get("FanControl", {})
+    curves = {c.get("Name"): c for c in fc.get("FanCurves", [])}
+    for item in body.get("curves") or []:
+        c = curves.get(item.get("name"))
+        if not c:
+            continue
+        k = curve_kind(c)
+        if k == "flat":
+            p = float(item["percent"])
+            if not 0 <= p <= 100:
+                raise ValueError("speed must be 0-100")
+            c["Percent"] = int(round(p))
+        elif k == "graph":
+            pts = sorted((float(a), float(b)) for a, b in item["points"])
+            if len(pts) < 2:
+                raise ValueError("a curve needs at least two points")
+            if any(not 0 <= b <= 100 for _, b in pts):
+                raise ValueError("speed must be 0-100")
+            if any(not -50 <= a <= 150 for a, _ in pts):
+                raise ValueError("temperature must be between -50 and 150")
+            c["Points"] = ["%s,%s" % (fmt(a), fmt(b)) for a, b in pts]
+    controls = {c.get("Identifier"): c for c in fc.get("Controls", [])}
+    for item in body.get("controls") or []:
+        c = controls.get(item.get("id"))
+        if not c:
+            continue
+        if "name" in item:
+            name = str(item["name"]).strip()
+            if not name or len(name) > 60:
+                raise ValueError("a fan name must be 1-60 characters")
+            c["NickName"] = name
+        if "enable" in item:
+            c["Enable"] = bool(item["enable"])
+        if "curve" in item:
+            v = item["curve"]
+            if v in (None, ""):
+                c["SelectedFanCurve"] = None
+            elif v in curves:
+                c["SelectedFanCurve"] = {"Name": v}
+            else:
+                raise ValueError("unknown curve '%s'" % v)
+        if "manual" in item:
+            c["ManualControl"] = bool(item["manual"])
+        for key, field, lo, hi in CONTROL_FIELDS:
+            if key in item:
+                v = float(item[key])
+                if not lo <= v <= hi:
+                    raise ValueError("%s must be %d to %d" % (key.replace("_", " "), lo, hi))
+                c[field] = int(round(v))
+        if (c.get("MinimumPercent") or 0) > (100 if c.get("MaximumPercent") is None else c["MaximumPercent"]):
+            raise ValueError("minimum % cannot be above maximum %")
+    return data
+
+
+def make_handler(engine, port):
+    allowed_hosts = {"127.0.0.1:%d" % port, "localhost:%d" % port}
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -734,65 +943,69 @@ def make_handler(engine):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
 
+        def local_only(self):
+            """This page controls fans: only answer requests made to this PC by name."""
+            if self.headers.get("Host", "") not in allowed_hosts:
+                self.send(403, json.dumps({"ok": False, "error": "wrong host"}))
+                return False
+            return True
+
         def do_GET(self):
+            if not self.local_only():
+                return
             if self.path == "/":
                 self.send(200, PAGE, "text/html; charset=utf-8")
             elif self.path == "/api/status":
                 with engine.lock:
-                    self.send(200, json.dumps(engine.status))
+                    self.send(200, json.dumps(dict(engine.status, dirty=engine.dirty)))
+            elif self.path == "/favicon.ico":
+                self.send(204, b"", "image/x-icon")
             elif self.path == "/api/curves":
                 with engine.lock:
-                    out = []
-                    for c in engine.cfg.fc().get("FanCurves", []):
-                        k = curve_kind(c)
-                        src = (c.get("SelectedTempSource") or {}).get("Identifier")
-                        item = {"name": c.get("Name"), "kind": k, "source": src,
-                                "source_name": friendly_source(engine.cfg.fc(), src)}
-                        if k == "graph":
-                            item["points"] = [list(p) for p in parse_points(c)]
-                        elif k == "flat":
-                            item["percent"] = c.get("Percent")
-                        out.append(item)
-                    self.send(200, json.dumps(out))
+                    self.send(200, json.dumps(curves_payload(engine.cfg.fc())))
+            elif self.path == "/api/controls":
+                with engine.lock:
+                    self.send(200, json.dumps(controls_payload(engine.cfg.fc())))
             else:
                 self.send(404, "{}")
 
         def do_POST(self):
-            if self.path != "/api/save":
-                return self.send(404, "{}")
-            host = self.headers.get("Host", "")
+            if not self.local_only():
+                return
             origin = self.headers.get("Origin")
-            if origin and origin.split("//")[-1] != host:        # only our own page may save
+            if origin and origin.split("//")[-1] not in allowed_hosts:      # only our own page may change things
                 return self.send(403, json.dumps({"ok": False, "error": "wrong origin"}))
+            if self.path not in ("/api/apply", "/api/save", "/api/saveas", "/api/discard"):
+                return self.send(404, "{}")
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                if length > 200000:
+                    raise ValueError("request too large")
+                body = json.loads(self.rfile.read(length) or b"{}")
+                out = {"ok": True}
                 with engine.lock:
-                    if engine.cfg.changed():
+                    if self.path == "/api/discard":
                         engine.cfg.load()
-                    curves = {c.get("Name"): c for c in engine.cfg.fc().get("FanCurves", [])}
-                    for item in body:
-                        c = curves.get(item.get("name"))
-                        if not c:
-                            continue
-                        k = curve_kind(c)
-                        if k == "flat":
-                            p = float(item["percent"])
-                            if not 0 <= p <= 100:
-                                raise ValueError("speed must be 0-100")
-                            c["Percent"] = int(p) if p == int(p) else p
-                        elif k == "graph":
-                            pts = sorted((float(a), float(b)) for a, b in item["points"])
-                            if len(pts) < 2:
-                                raise ValueError("a curve needs at least two points")
-                            if any(not 0 <= b <= 100 for _, b in pts):
-                                raise ValueError("speed must be 0-100")
-                            c["Points"] = ["%s,%s" % (fmt(a), fmt(b)) for a, b in pts]
-                    backup = engine.cfg.save()
-                    engine.hyst = {}
-                self.send(200, json.dumps({"ok": True, "backup": os.path.basename(backup)}))
+                        engine.dirty = False
+                        engine.hyst = {}
+                    elif self.path == "/api/saveas":
+                        fname, written = engine.cfg.save_copy(str(body.get("name", "")), bool(body.get("overwrite")))
+                        out = {"ok": written, "file": fname}
+                        if not written:
+                            out.update(exists=True, error="that name is already used")
+                    else:
+                        if body:
+                            engine.cfg.data = apply_edits(engine.cfg.data, body)
+                            engine.dirty = True
+                            engine.hyst = {}
+                        if self.path == "/api/save":
+                            out["backup"] = os.path.basename(engine.cfg.save())
+                            engine.dirty = False
+                self.send(200, json.dumps(out))
             except Exception as ex:
                 self.send(200, json.dumps({"ok": False, "error": str(ex)}))
     return H
@@ -901,7 +1114,7 @@ def main():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *x: stop.set())
     signal.signal(signal.SIGINT, lambda *x: stop.set())
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(eng))
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(eng, a.port))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log("FanBridge %s running%s. Page: http://127.0.0.1:%d  Config: %s"
         % (VERSION, " (DRY RUN)" if a.dry_run else "", a.port, cfg_path))
@@ -913,7 +1126,9 @@ def main():
                     with eng.lock:
                         cfg.load()
                         eng.hyst = {}
-                    log("Config file changed - reloaded.")
+                        lost = eng.dirty
+                        eng.dirty = False
+                    log("Config file changed - reloaded." + (" Unsaved page edits were dropped." if lost else ""))
             except Exception as ex:
                 log("Config reload failed (keeping the last good one): %s" % ex)
             now = time.monotonic()
